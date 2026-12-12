@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         webRocketAccelerator
 // @namespace    https://github.com/golegen/webRocketAccelerator
-// @version      5.10.2
+// @version      5.11.0
 // @author       凌泉素问
-// @description  v5.10.2 — 智能网页加速：预取·CDN镜像·GitHub加速·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
+// @description  v5.11.0 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -41,7 +41,7 @@ let _WRA_PC = false; // ensures injectPreconnect runs at most once per page
 // ════════════════════════════════════════════
 // 1. Configuration Constants
 // ════════════════════════════════════════════
-const V = '5.10.2';
+const V = '5.11.0';
 const P = 'wra_';
 
 const C = {
@@ -304,6 +304,62 @@ function recaptchaAccel(url) {
         return {url: out, flags: {recaptcha: true}};
     }
     return {url, flags: {}};
+}
+
+// ── Early reCAPTCHA interception ─────────────────────────────────────────────
+// Covers captcha scripts that are created BY JAVASCRIPT (templates, loaders, SPA widgets):
+//     const s = document.createElement('script'); s.src = 'https://www.google.com/recaptcha/api.js';
+//     // or s.setAttribute('src', ...)
+// Hooking the src setter / setAttribute rewrites these at assignment time, so the mirror is
+// requested from the start and the doomed google.com fetch is never issued.
+//
+// LIMITATION (measured, not assumed): a BLOCKING parser script written directly in the HTML
+//     <script src='https://www.google.com/recaptcha/api.js'></script>
+// does NOT go through either hook - the parser inserts it via an internal path, and a CDP probe
+// recorded 0 calls to both. Those scripts can only be corrected by the MutationObserver, which
+// runs after the parser has already issued the original request. The page therefore wastes one
+// failed google.com request (connection reset, ~0ms here) before the mirror loads, but the
+// captcha still renders correctly - verified end-to-end on dashboard.free-hosting.org/signup.
+let _wraRecaptchaHooked = false;
+function installRecaptchaInterceptor() {
+    if (_wraRecaptchaHooked) return;
+    if (typeof HTMLScriptElement === 'undefined') return;
+    if (!S.g('recaptcha_on', true)) return;
+    _wraRecaptchaHooked = true;
+
+    const rewrite = (v) => {
+        if (typeof v !== 'string' || v.indexOf('/recaptcha/') < 0) return v;
+        const r = recaptchaAccel(v);
+        return r.flags.recaptcha ? r.url : v;
+    };
+
+    // 1) `script.src = '...'` assignments
+    try {
+        const d = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+        if (d && d.set && d.get) {
+            Object.defineProperty(HTMLScriptElement.prototype, 'src', {
+                configurable: true, enumerable: d.enumerable,
+                get: d.get,
+                set: function (v) { return d.set.call(this, rewrite(v)); }
+            });
+        }
+    } catch (e) { /* non-fatal: fall back to observer path */ }
+
+    // 2) `el.setAttribute('src', '...')` — used by dynamic script injection (templates, loaders).
+    // NOTE: measured with a CDP probe, the HTML parser does NOT route through this or the src
+    // setter (hits = 0/0 for a parser-inserted <script src>), so a blocking parser script is only
+    // handled by the MutationObserver path. This hook still covers JS-created scripts, which is
+    // the common case for dynamically rendered captcha widgets.
+    try {
+        const origSet = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+            if (typeof name === 'string' && name.toLowerCase() === 'src' &&
+                this && this.tagName === 'SCRIPT') {
+                value = rewrite(value);
+            }
+            return origSet.call(this, name, value);
+        };
+    } catch (e) { /* non-fatal */ }
 }
 
 /**
@@ -1335,6 +1391,10 @@ function attachResourceObserver() {
     }).observe(target, {childList: true, subtree: true});
     return true;
 }
+
+// Install the early reCAPTCHA hook BEFORE the observer so dynamically-created captcha scripts are
+// rewritten at assignment time. Parser-inserted blocking scripts still go through the observer.
+try { installRecaptchaInterceptor(); } catch (e) { /* never break page load */ }
 
 // Attach immediately; if the documentElement did not exist yet, retry once the DOM is parsing.
 // Observing `document` already works at document-start, so retry is only a safety net for older engines.
