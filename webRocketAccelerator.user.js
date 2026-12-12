@@ -13,7 +13,7 @@
 // @connect      fastly.jsdelivr.net
 // @connect      cdn.bootcdn.net
 // @connect      cdn.staticfile.org
-// @connect      gh-proxy.com
+// @connect      gh-proxy.org
 // @connect      hosts.gitcdn.top
 // @connect      cdn.jsdelivr.net
 // @connect      registry.npmmirror.com
@@ -75,15 +75,15 @@ const C = {
 
     ghMirrors: Object.freeze([
         {re:/^https?:\/\/raw\.githubusercontent\.com\/([^\/]+)\/([^\/]+)\/(.+)$/,
-         r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3',m:'jsdelivr'},{u:'https://gh-proxy.com/raw.githubusercontent.com/$1/$2/$3',m:'gh-proxy'}]},
+         r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3',m:'jsdelivr'},{u:'https://gh-proxy.org/raw.githubusercontent.com/$1/$2/$3',m:'gh-proxy'}]},
         {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/([^\/]+)\/(.+)$/,
-         r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3/$4',m:'jsdelivr'},{u:'https://gh-proxy.com/raw.githubusercontent.com/$1/$2/$3/$4',m:'gh-proxy'}]},
+         r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3/$4',m:'jsdelivr'},{u:'https://gh-proxy.org/raw.githubusercontent.com/$1/$2/$3/$4',m:'gh-proxy'}]},
         {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/(?:releases\/download|archive)\/(.+)$/,
-         r:[{u:'https://gh-proxy.com/https://github.com/$1/$2/archive/$3',m:'gh-proxy'}]},
+         r:[{u:'https://gh-proxy.org/https://github.com/$1/$2/archive/$3',m:'gh-proxy'}]},
         {re:/^https?:\/\/codeload\.github\.com\/(.+)$/,
-         r:[{u:'https://gh-proxy.com/https://codeload.github.com/$1',m:'gh-proxy'}]},
+         r:[{u:'https://gh-proxy.org/https://codeload.github.com/$1',m:'gh-proxy'}]},
         {re:/^https?:\/\/gist\.github\.com\/(.+)$/,
-         r:[{u:'https://gh-proxy.com/https://gist.github.com/$1',m:'gh-proxy'}]},
+         r:[{u:'https://gh-proxy.org/https://gist.github.com/$1',m:'gh-proxy'}]},
     ]),
 
     preDomains: Object.freeze([
@@ -106,7 +106,7 @@ const C = {
         'https://github-production-user-asset-6210df.s3.amazonaws.com',
         'https://github-production-repository-file-5c1aeb.s3.amazonaws.com',
         // CDN mirrors
-        'https://cdn.jsdelivr.net','https://fastly.jsdelivr.net','https://gh-proxy.com',
+        'https://cdn.jsdelivr.net','https://fastly.jsdelivr.net','https://gh-proxy.org',
         'https://cdn.staticfile.org','https://cdn.bootcdn.net','https://cdnjs.loli.net',
         'https://registry.npmmirror.com','https://lib.baomitu.com','https://fonts.font.im',
     ]),
