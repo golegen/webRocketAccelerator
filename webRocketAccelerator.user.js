@@ -78,7 +78,9 @@ const C = {
          r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3',m:'jsdelivr'},{u:'https://gh-proxy.org/raw.githubusercontent.com/$1/$2/$3',m:'gh-proxy'}]},
         {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/blob\/([^\/]+)\/(.+)$/,
          r:[{u:'https://cdn.jsdelivr.net/gh/$1/$2@$3/$4',m:'jsdelivr'},{u:'https://gh-proxy.org/raw.githubusercontent.com/$1/$2/$3/$4',m:'gh-proxy'}]},
-        {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/(?:releases\/download|archive)\/(.+)$/,
+        {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/releases\/download\/(.+)$/,
+         r:[{u:'https://gh-proxy.org/https://github.com/$1/$2/releases/download/$3',m:'gh-proxy'}]},
+        {re:/^https?:\/\/github\.com\/([^\/]+)\/([^\/]+)\/archive\/(.+)$/,
          r:[{u:'https://gh-proxy.org/https://github.com/$1/$2/archive/$3',m:'gh-proxy'}]},
         {re:/^https?:\/\/codeload\.github\.com\/(.+)$/,
          r:[{u:'https://gh-proxy.org/https://codeload.github.com/$1',m:'gh-proxy'}]},
@@ -402,7 +404,7 @@ function stRpt() {
     const t = ses.pf || 1;
     const sesData = (((ses.skip||0)*500*1024) + ((ses.savedRes||0)*120*1024)) / (1024*1024);
     const sesTime = Math.round((ses.ps + ses.cdn + ses.gh + (ses.res||0)) * 0.3);
-    const cumData = (cum.data || 0) / (1024*1024); // stored in bytes, convert to MB
+    const cumData = (cum.data || 0) / 1024; // stored in KB, convert to MB (1024 KB = 1 MB)
     return {
         // Session
         pf:ses.pf, ps:ses.ps, fail:ses.pf_fail,
@@ -714,7 +716,7 @@ function prefetch(link) {
     
     // Quick exit if this URL was prefetched recently (debounce across observers)
     const now = Date.now();
-    if (prefetch._recent && now - prefetch._recent.get(u, 0) < 500) return;
+    if (prefetch._recent && now - (prefetch._recent.get(u) ?? 0) < 500) return;
 
     const smartOn = S.g('smart_on', true);
     const tier = smartOn ? cacheTier(u) : TIER.COLD;
@@ -1231,6 +1233,7 @@ function injectCSS() {
 // ════════════════════════════════════════════
 
 let _wra_mutationObserver = null;
+let _wra_intersectionObserver = null;  // declared at module scope — strict-mode assignment of undeclared var throws, breaking init() after this point
 function setupResourceObserver() {
     if (typeof MutationObserver === 'undefined') return;
     _wra_mutationObserver = new MutationObserver(mutations => {
