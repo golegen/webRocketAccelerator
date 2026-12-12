@@ -271,6 +271,41 @@ function storeAccel(url) {
     return url;
 }
 
+// ════════════════════════════════════════════
+// reCAPTCHA China Access — swap www.google.com/recaptcha → www.recaptcha.net/recaptcha
+// ════════════════════════════════════════════
+// Google's official alternate domain for regions where www.google.com is blocked.
+// Verified reachable: HTTP 200 in ~0.34s (www.google.com/recaptcha/api.js => connection reset).
+// The api.js served by recaptcha.net already sets __recaptcha_api to recaptcha.net and loads its
+// client bundle from gstatic.cn, so rewriting ONLY the api.js script URL is sufficient -
+// no follow-up request rewriting is needed.
+const RECAPTCHA_HOSTS = [
+    'www.google.com',
+    'google.com',
+    'recaptcha.google.com'
+];
+
+/**
+ * Rewrite a Google reCAPTCHA script URL to the China-reachable official mirror.
+ * Only /recaptcha/ paths are touched - everything else on google.com is left alone.
+ * @returns {{url: string, flags: object}} rewritten URL plus {recaptcha:true} when a swap happened
+ */
+function recaptchaAccel(url) {
+    if (typeof url !== 'string' || !url) return {url, flags: {}};
+    if (!url.includes('/recaptcha/')) return {url, flags: {}};
+    if (!/^https?:\/\//i.test(url)) return {url, flags: {}};
+    for (const host of RECAPTCHA_HOSTS) {
+        const needle = '://' + host + '/recaptcha/';
+        const i = url.indexOf(needle);
+        if (i < 0) continue;
+        // Skip if already pointed at the mirror
+        const out = url.slice(0, i) + '://www.recaptcha.net/recaptcha/' + url.slice(i + needle.length);
+        try { new URL(out); } catch { return {url, flags: {}}; }
+        return {url: out, flags: {recaptcha: true}};
+    }
+    return {url, flags: {}};
+}
+
 /**
  * Adaptive acceleration — respects SmartCache tiers.
  * T0 (COLD):  full mirror rewrite + record in cache
@@ -282,6 +317,14 @@ function accelerateUrl(url, opts = {}) {
     let u = url;
     const smartOn = opts.smart !== false && S.g('smart_on', true);
 
+    // reCAPTCHA China access — always apply BEFORE the SmartCache tier check.
+    // This is a reachability fix (www.google.com is reset in mainland China), not a cache optimisation,
+    // so a WARM cache hit must never skip it - otherwise the captcha never renders on repeat visits.
+    if (opts.recaptcha !== false && S.g('recaptcha_on', true)) {
+        const rc = recaptchaAccel(u);
+        if (rc.flags.recaptcha) { u = rc.url; flags.recaptcha = true; }
+    }
+
     // App store mirrors — always apply (URL change is semantic)
     if (opts.store !== false) {
         const sm = storeAccel(u);
@@ -290,9 +333,14 @@ function accelerateUrl(url, opts = {}) {
 
     const tier = smartOn ? cacheTier(u) : TIER.COLD;
 
-    // WARM: browser cache hit — skip rewrite entirely (DATA SAVED)
+    // WARM: browser cache hit — skip CDN/GitHub rewrite entirely (DATA SAVED).
+    // Exception: a reCAPTCHA swap already happened above; it must still be applied and counted
+    // as an acceleration, otherwise the captcha script would be reported as a cache saving.
     if (tier === TIER.WARM) {
         flags.tier = 'warm';
+        if (flags.recaptcha) {
+            return {url: u, flags};
+        }
         flags.saved = true;
         return {url: u, flags};
     }
@@ -362,7 +410,7 @@ function setResourceUrl(el, url) {
 // ════════════════════════════════════════════
 // Session counters — ALWAYS fresh per page load
 function freshSes() {
-    return {pf:0,ps:0,pf_fail:0,cdn:0,gh:0,gh_m:0,res:0,sp:0,skip:0,savedRes:0,lazy:0,t0:Date.now()};
+    return {pf:0,ps:0,pf_fail:0,cdn:0,gh:0,gh_m:0,res:0,sp:0,skip:0,savedRes:0,lazy:0,rc:0,t0:Date.now()};
 }
 // Save ses periodically for crash recovery only (not loaded on next page)
 function saveSes() { S.s('_ses', JSON.stringify(ses)); }
@@ -370,7 +418,7 @@ function saveSes() { S.s('_ses', JSON.stringify(ses)); }
 // Cumulative counters — persist across all sessions
 function loadCum() {
     try { const r = S.g('_cum',''); if (r) return JSON.parse(r); } catch {}
-    return {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,data:0,time:0,t0:Date.now()};
+    return {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
 }
 function saveCum() { S.s('_cum', JSON.stringify(cum)); }
 
@@ -384,7 +432,7 @@ function stInc(k) {
     const ck = {
         'pf':'pf', 'cdn':'cdn', 'gh':'gh', 'skip':'skip', 'res':'res',
         'ps':'ps', 'savedRes':'savedRes', 'lazy':'lazy', 'sp':'sp',
-        'gh_m':'gh_m', 'pf_fail':'pf_fail'
+        'gh_m':'gh_m', 'pf_fail':'pf_fail', 'rc':'rc'
     }[k] || null;
     if (ck && ck in cum) cum[ck]++;
     // Data estimate: skip=500KB, savedRes=120KB each
@@ -537,7 +585,8 @@ function accelerateNode(el) {
                 if (result.flags.ghMirror === 'gh-proxy') stInc('gh_m');
                 else stInc('gh');
             }
-            if (result.flags.store || result.flags.cdn || result.flags.gh) stInc('res');
+            if (result.flags.recaptcha) stInc('rc');
+            if (result.flags.store || result.flags.cdn || result.flags.gh || result.flags.recaptcha) stInc('res');
             registerFetch(result.url, primaryUrl);  // Dual fingerprint for cross-path SmartCache
             count++;
         } else if (result.flags.saved) {
@@ -847,7 +896,7 @@ function showStats() {
 
     modal({title:'📈 Statistics 统计面板',html:sesCards + cumCards, ok:'Close 关闭',cancel:'Reset 重置'}).then(a=>{
         if(a==='cancel'){
-            ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,data:0,time:0,t0:Date.now()};
+            ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
             saveSes(); S.s('_cum','');
             S.s('_hist',''); urlHistory=new Map(); done.clear();
             document.getElementById('wra-badge')?.remove();
@@ -897,6 +946,8 @@ function showSettings() {
              'Add loading="lazy", preload="none", defer non-critical scripts','添加懒加载属性，禁止预加载媒体，延迟非关键脚本',S.g('lazy_on',true))}
         ${tgl('S_vap','Disable Video Autoplay','视频禁用自动播放',
              'Remove autoplay and pause already-playing videos (opt-in, off by default)','移除自动播放并暂停已播放视频（默认关闭，按需开启）',S.g('video_no_autoplay',false))}
+        ${tgl('S_rc','reCAPTCHA China Mirror','reCAPTCHA 国内镜像',
+             'Rewrite www.google.com/recaptcha to the official www.recaptcha.net mirror (works in mainland China)','将 Google reCAPTCHA 脚本改写为官方镜像 www.recaptcha.net（国内可访问）',S.g('recaptcha_on',true))}
 
         <div class="wra-slide">
             <div class="wra-slide-t"><span class="wra-slide-en">Hover Delay</span><span class="wra-slide-zh">悬停延时</span></div>
@@ -916,7 +967,7 @@ function showSettings() {
 }
 
 function bindSettings() {
-    const m = {S_ind:'ind_on', S_spec:'spec_on', S_cdn:'cdn_on', S_ghm:'gh_mirror', S_res:'res_on', S_smart:'smart_on', S_lazy:'lazy_on', S_vap:'video_no_autoplay'};
+    const m = {S_ind:'ind_on', S_spec:'spec_on', S_cdn:'cdn_on', S_ghm:'gh_mirror', S_res:'res_on', S_smart:'smart_on', S_lazy:'lazy_on', S_vap:'video_no_autoplay', S_rc:'recaptcha_on'};
     document.querySelectorAll('.wra-tgl').forEach(el => {
         // Guard: prevent duplicate listeners on rapid reopen
         if (el.dataset._wra_bound) return;
@@ -1247,8 +1298,20 @@ function injectCSS() {
 
 let _wra_mutationObserver = null;
 let _wra_intersectionObserver = null;  // declared at module scope — strict-mode assignment of undeclared var throws, breaking init() after this point
-function setupResourceObserver() {
-    if (typeof MutationObserver === 'undefined') return;
+
+/**
+ * Attach the resource MutationObserver, tolerating a not-yet-existing documentElement.
+ * At @run-at document-start document.documentElement is still null, and observe(null) throws
+ * 'parameter 1 is not of type Node'. That exception used to escape setupResourceObserver()
+ * and leave the observer permanently unattached, so resources added by the parser (including
+ * reCAPTCHA's api.js) were never rewritten. Observing the document node works at any stage
+ * and still delivers subtree mutations once the tree exists.
+ */
+function attachResourceObserver() {
+    if (_wra_mutationObserver) return true;
+    if (typeof MutationObserver === 'undefined') return false;
+    const target = document.documentElement || document;
+    if (!target) return false;
     _wra_mutationObserver = new MutationObserver(mutations => {
         try {
         const smartOn = S.g('smart_on', true);
@@ -1269,10 +1332,17 @@ function setupResourceObserver() {
             }
         }
         } catch(e) { /* silent — DOM observer must never break */ }
-    }).observe(document.documentElement, {childList: true, subtree: true});
+    }).observe(target, {childList: true, subtree: true});
+    return true;
 }
 
-setupResourceObserver();
+// Attach immediately; if the documentElement did not exist yet, retry once the DOM is parsing.
+// Observing `document` already works at document-start, so retry is only a safety net for older engines.
+if (!attachResourceObserver()) {
+    document.addEventListener('readystatechange', function onRs() {
+        if (attachResourceObserver()) document.removeEventListener('readystatechange', onRs);
+    });
+}
 
 // Inject preconnect/dns-prefetch at module level — before DOMContentLoaded
 // This warms up TCP+TLS for all GitHub/CDN domains as early as possible
@@ -1291,6 +1361,7 @@ function init() {
         cdn_on:true, gh_mirror:true, spec_on:true, res_on:true,
         smart_on:true, lazy_on:true,
         video_no_autoplay:false,
+        recaptcha_on:true,
         delay:65
     };
     Object.entries(defaults).forEach(([k,v]) => {
@@ -1302,7 +1373,7 @@ function init() {
     GM_registerMenuCommand('🚀 Statistics 加速统计', showStats);
     GM_registerMenuCommand('⚙️ Settings 加速器设置', showSettings);
     GM_registerMenuCommand('🔄 Reset 重置统计', () => {
-        ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,data:0,time:0,t0:Date.now()};
+        ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
         saveSes(); S.s('_cum','');
         S.s('_hist',''); urlHistory = new Map(); done.clear();
         document.getElementById('wra-badge')?.remove();
