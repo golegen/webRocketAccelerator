@@ -454,6 +454,14 @@ function lazyElement(el) {
         applied = true;
     }
 
+    // Video disable autoplay (user opt-in, default off) — removes autoplay attr & pauses already-playing video.
+    // pause() returns undefined (NOT a Promise), so do NOT use .catch() — wrap in try/catch instead.
+    if (tag === 'VIDEO' && S.g('video_no_autoplay', false) && el.hasAttribute('autoplay')) {
+        el.removeAttribute('autoplay');
+        if (!el.paused) { try { el.pause(); } catch {} }
+        applied = true;
+    }
+
     // Inject font-display:swap on @font-face stylesheets via a data hint
     // (Actual injection done via style observer, not per-element)
 
@@ -576,8 +584,11 @@ function scanExistingResources() {
     document.querySelectorAll('script[src], link[href], img[src], iframe[src], video[src], audio[src], source[src]').forEach(el => {
         // Guard: skip already-executed SCRIPT to prevent double execution (改src会触发重新下载+执行)
         if (el.tagName === 'SCRIPT' && el.src && !el.dataset.wra_accelerated) {
-            // Check if script has completed loading — if so, skip acceleration
-            if (el.complete && el.readyState === 'loaded') return;
+            // HTMLScriptElement has NO complete/readyState props (those are on HTMLImageElement/document),
+            // so the old `el.complete && el.readyState === 'loaded'` guard was always false and never skipped
+            // already-executed scripts. Anti-double-execution is handled by the data-wra-accelerated marker
+            // set in accelerateNode() and checked in the outer condition above.
+            if (el.dataset.wra_lazy) return;  // already deferred by lazyElement — skip re-processing
             // Only accelerate scripts that haven't started loading yet
             if (!el.src.startsWith(location.origin)) {
                 const sub = accelerateNode(el);
@@ -884,6 +895,8 @@ function showSettings() {
              'Tiered: cold→mirror, warm→skip, stale→refresh','分层策略：首次镜像加速，热缓存跳过省流，过期重新加速',S.g('smart_on',true))}
         ${tgl('S_lazy','Lazy Loading Optimizer','懒加载优化器',
              'Add loading="lazy", preload="none", defer non-critical scripts','添加懒加载属性，禁止预加载媒体，延迟非关键脚本',S.g('lazy_on',true))}
+        ${tgl('S_vap','Disable Video Autoplay','视频禁用自动播放',
+             'Remove autoplay and pause already-playing videos (opt-in, off by default)','移除自动播放并暂停已播放视频（默认关闭，按需开启）',S.g('video_no_autoplay',false))}
 
         <div class="wra-slide">
             <div class="wra-slide-t"><span class="wra-slide-en">Hover Delay</span><span class="wra-slide-zh">悬停延时</span></div>
@@ -903,7 +916,7 @@ function showSettings() {
 }
 
 function bindSettings() {
-    const m = {S_ind:'ind_on', S_spec:'spec_on', S_cdn:'cdn_on', S_ghm:'gh_mirror', S_res:'res_on', S_smart:'smart_on', S_lazy:'lazy_on'};
+    const m = {S_ind:'ind_on', S_spec:'spec_on', S_cdn:'cdn_on', S_ghm:'gh_mirror', S_res:'res_on', S_smart:'smart_on', S_lazy:'lazy_on', S_vap:'video_no_autoplay'};
     document.querySelectorAll('.wra-tgl').forEach(el => {
         // Guard: prevent duplicate listeners on rapid reopen
         if (el.dataset._wra_bound) return;
@@ -1277,6 +1290,7 @@ function init() {
         ind_on:false,
         cdn_on:true, gh_mirror:true, spec_on:true, res_on:true,
         smart_on:true, lazy_on:true,
+        video_no_autoplay:false,
         delay:65
     };
     Object.entries(defaults).forEach(([k,v]) => {
