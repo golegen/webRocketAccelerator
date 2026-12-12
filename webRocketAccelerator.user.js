@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         webRocketAccelerator
 // @namespace    https://github.com/golegen/webRocketAccelerator
-// @version      5.11.1
+// @version      5.11.2
 // @author       凌泉素问
-// @description  v5.11.1 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
+// @description  v5.11.2 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -41,7 +41,7 @@ let _WRA_PC = false; // ensures injectPreconnect runs at most once per page
 // ════════════════════════════════════════════
 // 1. Configuration Constants
 // ════════════════════════════════════════════
-const V = '5.11.1';
+const V = '5.11.2';
 const P = 'wra_';
 
 const C = {
@@ -111,6 +111,10 @@ const C = {
         'https://cdn.jsdelivr.net','https://fastly.jsdelivr.net','https://gh-proxy.org',
         'https://cdn.staticfile.org','https://cdn.bootcdn.net','https://cdnjs.loli.net',
         'https://registry.npmmirror.com','https://lib.baomitu.com','https://fonts.font.im',
+        // reCAPTCHA mirror — warming the TCP/TLS handshake here is what makes the
+        // <script> swap below win its race against the parser's doomed google.com
+        // request: the mirror socket is already open when the replacement node starts.
+        'https://www.recaptcha.net','https://www.gstatic.cn',
     ]),
 
     blockWords: /\b(login|logout|register|signin|signup|signout|pay|create|edit|reset|submit|doubleclick)\b/i,
@@ -345,20 +349,41 @@ function installRecaptchaInterceptor() {
         }
     } catch (e) { /* non-fatal: fall back to observer path */ }
 
-    // 2) `el.setAttribute('src', '...')` — used by dynamic script injection (templates, loaders).
+    // 2) `el.setAttribute('src'|'href', '...')` — used by dynamic injection (templates, loaders).
+    // Covers SCRIPT and also IFRAME (the anchor/bframe widgets are iframes pointing at
+    // /recaptcha/api2/...) and LINK (preload/prefetch of api.js).
     // NOTE: measured with a CDP probe, the HTML parser does NOT route through this or the src
     // setter (hits = 0/0 for a parser-inserted <script src>), so a blocking parser script is only
-    // handled by the MutationObserver path. This hook still covers JS-created scripts, which is
+    // handled by the MutationObserver path. This hook still covers JS-created nodes, which is
     // the common case for dynamically rendered captcha widgets.
     try {
         const origSet = Element.prototype.setAttribute;
         Element.prototype.setAttribute = function (name, value) {
-            if (typeof name === 'string' && name.toLowerCase() === 'src' &&
-                this && this.tagName === 'SCRIPT') {
-                value = rewrite(value);
+            if (typeof name === 'string') {
+                const n = name.toLowerCase();
+                if ((n === 'src' || n === 'href') && this &&
+                    (this.tagName === 'SCRIPT' || this.tagName === 'IFRAME' || this.tagName === 'LINK')) {
+                    value = rewrite(value);
+                }
             }
             return origSet.call(this, name, value);
         };
+    } catch (e) { /* non-fatal */ }
+
+    // 3) `iframe.src = '...'` / `link.href = '...'` property writes
+    try {
+        for (const [Ctor, prop] of [[typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : null, 'src'],
+                                    [typeof HTMLLinkElement !== 'undefined' ? HTMLLinkElement : null, 'href']]) {
+            if (!Ctor) continue;
+            const d = Object.getOwnPropertyDescriptor(Ctor.prototype, prop);
+            if (d && d.set && d.get) {
+                Object.defineProperty(Ctor.prototype, prop, {
+                    configurable: true, enumerable: d.enumerable,
+                    get: d.get,
+                    set: function (v) { return d.set.call(this, rewrite(v)); }
+                });
+            }
+        }
     } catch (e) { /* non-fatal */ }
 }
 
