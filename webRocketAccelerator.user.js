@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         webRocketAccelerator
 // @namespace    https://github.com/golegen/webRocketAccelerator
-// @version      5.11.0
+// @version      5.11.1
 // @author       凌泉素问
-// @description  v5.11.0 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
+// @description  v5.11.1 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -41,7 +41,7 @@ let _WRA_PC = false; // ensures injectPreconnect runs at most once per page
 // ════════════════════════════════════════════
 // 1. Configuration Constants
 // ════════════════════════════════════════════
-const V = '5.11.0';
+const V = '5.11.1';
 const P = 'wra_';
 
 const C = {
@@ -449,6 +449,26 @@ function setResourceUrl(el, url) {
     const tag = el.tagName;
     if (tag === 'SCRIPT' || tag === 'IMG' || tag === 'IFRAME' ||
         tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') {
+        // A <script> that the parser already started will NOT re-fetch when its src changes:
+        // the element is flagged 'already started' and the property write is silently ignored
+        // for loading purposes. Measured with CDP: assigning src switched the attribute to the
+        // mirror but produced zero network request, leaving window.grecaptcha undefined.
+        // Replacing the element with a fresh one is the only reliable way to make it load.
+        if (tag === 'SCRIPT' && el.parentNode && el.src) {
+            const ns = document.createElement('script');
+            for (let i = 0; i < el.attributes.length; i++) {
+                const a = el.attributes[i];
+                if (a.name === 'src') continue;
+                ns.setAttribute(a.name, a.value);
+            }
+            ns.src = url;
+            try {
+                el.parentNode.replaceChild(ns, el);
+                return true;
+            } catch (e) {
+                // fall through to the plain property assignment
+            }
+        }
         if (el.src !== undefined) el.src = url;
         else el.setAttribute('src', url);
         return true;
