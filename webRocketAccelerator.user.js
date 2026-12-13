@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         webRocketAccelerator
 // @namespace    https://github.com/golegen/webRocketAccelerator
-// @version      5.11.2
+// @version      5.11.3
 // @author       凌泉素问
-// @description  v5.11.2 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
+// @description  v5.11.3 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -41,7 +41,7 @@ let _WRA_PC = false; // ensures injectPreconnect runs at most once per page
 // ════════════════════════════════════════════
 // 1. Configuration Constants
 // ════════════════════════════════════════════
-const V = '5.11.2';
+const V = '5.11.3';
 const P = 'wra_';
 
 const C = {
@@ -66,7 +66,9 @@ const C = {
         {p:'gravatar.com/avatar',             r:['https://gravatar.loli.net/avatar','https://cdn.sep.cc/avatar']},
         {p:'stackpath.bootstrapcdn.com',       r:['https://cdn.staticfile.org','https://cdn.bootcdn.net','https://lib.baomitu.com']},
         {p:'cdn.jsdelivr.net',                r:['https://fastly.jsdelivr.net','https://cdn.jsdelivr.net']},
-        {p:'unpkg.com',                        r:['https://registry.npmmirror.com','https://cdn.staticfile.org','https://lib.baomitu.com']},
+        // unpkg needs the npmmirror layout (pkg@ver/path -> pkg/ver/files/path); the plain
+        // prefix swap produced 404 for every package (measured), so it is handled separately.
+        {p:'unpkg.com', special:'npmmirror'},
         {p:'code.jquery.com',                  r:['https://cdn.staticfile.org','https://cdn.bootcdn.net','https://lib.baomitu.com']},
         {p:'maxcdn.bootstrapcdn.com',          r:['https://cdn.bootcdn.net','https://cdn.staticfile.org','https://lib.baomitu.com']},
         {p:'use.fontawesome.com',              r:['https://cdn.staticfile.org','https://cdn.bootcdn.net']},
@@ -243,6 +245,28 @@ function cdnAccel(url) {
         const i = url.indexOf(r.p);
         if (i < 0) continue;
         const path = url.slice(i + r.p.length);
+
+        // unpkg.com serves `pkg@version/file`; npmmirror serves it as `pkg/version/files/file`.
+        // A plain prefix swap turns every unpkg URL into a 404 (measured on jquery@3.7.1),
+        // so translate the layout. jsDelivr's npm endpoint accepts the original form and is
+        // used as the fallback when the spec has no explicit version.
+        if (r.special === 'npmmirror') {
+            const m = path.match(/^(\/{0,2})((?:@[^\/@]+\/)?[^\/@]+)(?:@([^\/]+))?(\/.*)?$/);
+            if (m) {
+                const pkg = m[2];
+                const ver = m[3];
+                const file = m[4] || '';
+                if (ver) {
+                    const out = 'https://registry.npmmirror.com/' + pkg + '/' + ver + '/files' + file;
+                    try { new URL(out); return out; } catch (e) { /* fall through */ }
+                }
+                // No pinned version: jsDelivr resolves `latest` correctly, npmmirror needs /latest/files
+                const jd = 'https://fastly.jsdelivr.net/npm' + path;
+                try { new URL(jd); return jd; } catch (e) { /* fall through */ }
+            }
+            continue;
+        }
+
         for (const base of r.r) {
             try { new URL(base+path); return base+path } catch {}
         }
@@ -859,9 +883,14 @@ function applySpec() {
     }
     if (!urls.length) return;
     document.querySelector('script[type="speculationrules"]')?.remove();
-    // Use correct SpeculationRules format: url_matches accepts an array of exact URLs
+    // A `document` source rule needs `where.href_matches` (a string the browser matches
+    // against the URL), NOT `url_matches` — the old form made Chrome log
+    //   "Could not infer type of document rule predicate, no valid type specified"
+    // and silently discard the whole rule set, so prerender never ran at all.
+    // `url_matches` is only valid inside a `list` source, which is what we emit below:
+    // the list form needs no predicate at all and is the correct shape for a fixed URL set.
     const s = document.createElement('script'); s.type='speculationrules';
-    s.textContent=JSON.stringify({prerender:[{source:'document',where:{url_matches:urls},eagerness:'moderate'}]});
+    s.textContent=JSON.stringify({prerender:[{source:'list',urls:urls,eagerness:'moderate'}]});
     document.head?.appendChild(s);
     stInc('sp');
 }
