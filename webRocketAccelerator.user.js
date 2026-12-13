@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         webRocketAccelerator
 // @namespace    https://github.com/golegen/webRocketAccelerator
-// @version      5.11.3
+// @version      5.11.4
 // @author       凌泉素问
-// @description  v5.11.3 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
+// @description  v5.11.4 — 智能网页加速：预取·CDN镜像·GitHub加速·reCAPTCHA国内镜像·省流·智能缓存 | Smart web accelerator with per-page session + all-time cumulative stats
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -41,7 +41,7 @@ let _WRA_PC = false; // ensures injectPreconnect runs at most once per page
 // ════════════════════════════════════════════
 // 1. Configuration Constants
 // ════════════════════════════════════════════
-const V = '5.11.3';
+const V = '5.11.4';
 const P = 'wra_';
 
 const C = {
@@ -268,7 +268,12 @@ function cdnAccel(url) {
         }
 
         for (const base of r.r) {
-            try { new URL(base+path); return base+path } catch {}
+            const cand = base + path;
+            try { new URL(cand); } catch (e) { continue; }
+            // Skip a mirror that already failed on this page: retrying a dead host for every
+            // later resource only adds latency and more failed loads.
+            if (typeof mirrorBlocked === 'function' && mirrorBlocked(cand)) continue;
+            return cand;
         }
     }
     return url;
@@ -471,6 +476,71 @@ function accelerateUrl(url, opts = {}) {
     return {url: u, flags};
 }
 
+// ── Mirror health: fall back to the original when a rewritten resource fails ──
+// A rewrite that 404s is worse than no rewrite: the page loses a file it would have loaded.
+// Measured examples that motivated this: unpkg.com -> npmmirror produced 404 for every
+// package, and cdn.jsdelivr.net -> cdn.staticfile.org produced 404 for /npm/ paths.
+// Each failure is attributed to the MIRROR HOST and remembered for the session, so the same
+// dead mirror is not retried for every following resource on the page.
+const _mirrorDead = Object.create(null);   // host -> expiry timestamp
+const MIRROR_DEAD_TTL = 600_000;           // 10 min
+
+function mirrorHost(url) {
+    try { return new URL(url).host; } catch (e) { return ''; }
+}
+
+function markMirrorDead(url) {
+    const h = mirrorHost(url);
+    if (!h) return;
+    _mirrorDead[h] = Date.now() + MIRROR_DEAD_TTL;
+    stInc('mirrorDead');
+}
+
+function isMirrorDead(url) {
+    const h = mirrorHost(url);
+    if (!h) return false;
+    const until = _mirrorDead[h];
+    if (!until) return false;
+    if (Date.now() > until) { delete _mirrorDead[h]; return false; }
+    return true;
+}
+
+/**
+ * Restore `original` when a mirrored `el` fails to load.
+ * Only the mirrored path gets an error listener; a resource that loads fine is untouched.
+ */
+function attachMirrorFallback(el, original, mirrored) {
+    if (!el || !original) return;
+    const onFail = () => {
+        try {
+            markMirrorDead(mirrored);
+            stInc('mirrorFallback');
+            // Re-issue against the original address. For a script this means a fresh node,
+            // because an element that already failed is 'already started' and cannot be reused.
+            if (el.tagName === 'SCRIPT' && el.parentNode) {
+                const ns = document.createElement('script');
+                for (let i = 0; i < el.attributes.length; i++) {
+                    const a = el.attributes[i];
+                    if (a.name === 'src') continue;
+                    ns.setAttribute(a.name, a.value);
+                }
+                ns.src = original;
+                el.parentNode.replaceChild(ns, el);
+            } else if (el.tagName === 'LINK') {
+                el.href = original;
+            } else if (el.src !== undefined) {
+                el.src = original;
+            }
+        } catch (e) { /* best effort: never break the page over a fallback */ }
+    };
+    try {
+        el.addEventListener('error', onFail, { once: true });
+    } catch (e) { /* non-fatal */ }
+}
+
+/** True when a URL points at a mirror that has already failed in this session. */
+function mirrorBlocked(u) { return isMirrorDead(u); }
+
 /** Register that a resource URL was successfully fetched. If originalUrl is provided, also cache the original URL fingerprint for cross-path SmartCache matching. */
 function registerFetch(url, originalUrl) {
     cacheTouch(url);
@@ -494,8 +564,10 @@ function getResourceUrl(el) {
     return null;
 }
 
-function setResourceUrl(el, url) {
+function setResourceUrl(el, url, orig) {
     const tag = el.tagName;
+    // `orig` is the pre-rewrite address. When given, a failed mirror is rolled back to it.
+    if (!orig) orig = getResourceUrl(el) || '';
     if (tag === 'SCRIPT' || tag === 'IMG' || tag === 'IFRAME' ||
         tag === 'VIDEO' || tag === 'AUDIO' || tag === 'SOURCE') {
         // A <script> that the parser already started will NOT re-fetch when its src changes:
@@ -511,6 +583,10 @@ function setResourceUrl(el, url) {
                 ns.setAttribute(a.name, a.value);
             }
             ns.src = url;
+            // If the mirror turns out to be dead, put the ORIGINAL url back instead of leaving
+            // a broken element behind. Without this a bad rewrite is strictly worse than no
+            // rewrite at all: the page loses a resource it would otherwise have loaded.
+            if (orig && orig !== url) attachMirrorFallback(ns, orig, url);
             try {
                 el.parentNode.replaceChild(ns, el);
                 return true;
@@ -518,11 +594,13 @@ function setResourceUrl(el, url) {
                 // fall through to the plain property assignment
             }
         }
+        if (orig && orig !== url) attachMirrorFallback(el, orig, url);
         if (el.src !== undefined) el.src = url;
         else el.setAttribute('src', url);
         return true;
     }
     if (tag === 'LINK') {
+        if (orig && orig !== url) attachMirrorFallback(el, orig, url);
         if (el.href !== undefined) el.href = url;
         else el.setAttribute('href', url);
         return true;
@@ -535,7 +613,7 @@ function setResourceUrl(el, url) {
 // ════════════════════════════════════════════
 // Session counters — ALWAYS fresh per page load
 function freshSes() {
-    return {pf:0,ps:0,pf_fail:0,cdn:0,gh:0,gh_m:0,res:0,sp:0,skip:0,savedRes:0,lazy:0,rc:0,t0:Date.now()};
+    return {pf:0,ps:0,pf_fail:0,cdn:0,gh:0,gh_m:0,res:0,sp:0,skip:0,savedRes:0,lazy:0,rc:0,mirrorFallback:0,mirrorDead:0,t0:Date.now()};
 }
 // Save ses periodically for crash recovery only (not loaded on next page)
 function saveSes() { S.s('_ses', JSON.stringify(ses)); }
@@ -543,7 +621,7 @@ function saveSes() { S.s('_ses', JSON.stringify(ses)); }
 // Cumulative counters — persist across all sessions
 function loadCum() {
     try { const r = S.g('_cum',''); if (r) return JSON.parse(r); } catch {}
-    return {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
+    return {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,mirrorFallback:0,mirrorDead:0,t0:Date.now()};
 }
 function saveCum() { S.s('_cum', JSON.stringify(cum)); }
 
@@ -557,7 +635,8 @@ function stInc(k) {
     const ck = {
         'pf':'pf', 'cdn':'cdn', 'gh':'gh', 'skip':'skip', 'res':'res',
         'ps':'ps', 'savedRes':'savedRes', 'lazy':'lazy', 'sp':'sp',
-        'gh_m':'gh_m', 'pf_fail':'pf_fail', 'rc':'rc'
+        'gh_m':'gh_m', 'pf_fail':'pf_fail', 'rc':'rc',
+        'mirrorFallback':'mirrorFallback', 'mirrorDead':'mirrorDead'
     }[k] || null;
     if (ck && ck in cum) cum[ck]++;
     // Data estimate: skip=500KB, savedRes=120KB each
@@ -592,6 +671,7 @@ function stRpt() {
         cumCdn:cum.cdn, cumGh:cum.gh, cumSkip:cum.skip,
         cumRes:cum.res, cumPs:cum.ps||0, cumSavedRes:cum.savedRes||0,
         cumLazy:cum.lazy||0, cumSp:cum.sp||0, cumGhM:cum.gh_m||0,
+        cumMf:cum.mirrorFallback||0, cumMd:cum.mirrorDead||0,
         cumData:cumData.toFixed(1),
         cumTime:(cum.time/10)|0, cumSince:Math.floor((Date.now()-cum.t0)/1000),
     };
@@ -702,7 +782,7 @@ function accelerateNode(el) {
     if (primaryUrl) {
         const result = accelerateUrl(primaryUrl, {smart: smartOn, cdn: cdnOn, gh: ghMirror});
         if (result.url !== primaryUrl && !result.flags.saved) {
-            setResourceUrl(el, result.url);
+            setResourceUrl(el, result.url, primaryUrl);
             el.dataset.wra_accelerated = '1';
             if (result.flags.cdn) stInc('cdn');
             if (result.flags.gh) {
@@ -1016,7 +1096,9 @@ function showStats() {
             rw('Prefetches Skipped','预取累计跳过',r.cumSkip,'','c-n')+
             rw('Rewrites Skipped','重写累计跳过',r.cumSavedRes,'','c-s')+
             rw('Lazy Deployments','懒加载累计',r.cumLazy,'','c-l')+
-            rw('Speculations Fired','预渲染累计',r.cumSp,'','c-w'))+
+            rw('Speculations Fired','预渲染累计',r.cumSp,'','c-w')+
+            rw('Mirror Fallbacks','镜像回退次数',r.cumMf,'','c-s')+
+            rw('Dead Mirrors Found','失效镜像数',r.cumMd,'','c-n'))+
         c0('💎','Lifetime Savings','历史节省统计',
             rw('Total Data Saved (est.)','累计节省流量(估算)',r.cumData,' MB','c-p')+
             rw('Total Time Saved (est.)','累计节省时间(估算)',fmt(r.cumTime),'','c-a')+
@@ -1026,7 +1108,7 @@ function showStats() {
 
     modal({title:'📈 Statistics 统计面板',html:sesCards + cumCards, ok:'Close 关闭',cancel:'Reset 重置'}).then(a=>{
         if(a==='cancel'){
-            ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
+            ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,mirrorFallback:0,mirrorDead:0,t0:Date.now()};
             saveSes(); S.s('_cum','');
             S.s('_hist',''); urlHistory=new Map(); done.clear();
             document.getElementById('wra-badge')?.remove();
@@ -1507,7 +1589,7 @@ function init() {
     GM_registerMenuCommand('🚀 Statistics 加速统计', showStats);
     GM_registerMenuCommand('⚙️ Settings 加速器设置', showSettings);
     GM_registerMenuCommand('🔄 Reset 重置统计', () => {
-        ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,t0:Date.now()};
+        ses = freshSes(); cum = {cdn:0,gh:0,gh_m:0,pf:0,pf_fail:0,skip:0,res:0,ps:0,savedRes:0,lazy:0,sp:0,rc:0,data:0,time:0,mirrorFallback:0,mirrorDead:0,t0:Date.now()};
         saveSes(); S.s('_cum','');
         S.s('_hist',''); urlHistory = new Map(); done.clear();
         document.getElementById('wra-badge')?.remove();
